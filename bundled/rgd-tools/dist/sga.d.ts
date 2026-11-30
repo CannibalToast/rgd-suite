@@ -50,6 +50,7 @@ export declare class SgaArchive {
      * Get archive type string
      */
     get archiveType(): string;
+    private fileEntries;
     /**
      * List all files in the archive
      */
