@@ -9,6 +9,8 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { openSgaArchive } = require('../bundled/rgd-tools/dist/sga');
+const { buildSga } = require('./fixtures/build-sga');
 
 function extractWithConfinement(outputDir, entries) {
     const resolvedBase = path.resolve(outputDir);
@@ -82,6 +84,53 @@ test('bundled sga.js extractFiles includes zip-slip guards', () => {
     assert.ok(src.includes('path traversal') || src.includes('Skipping path traversal'));
     assert.ok(src.includes('out-of-bounds') || src.includes('startsWith(baseWithSep)'));
     assert.ok(src.includes("p === '..'"));
+});
+
+function withArchive(dirs, options, check) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sga-extract-'));
+    try {
+        const archivePath = path.join(tmp, 'test.sga');
+        fs.writeFileSync(archivePath, buildSga(dirs, options));
+        check(openSgaArchive(archivePath), path.join(tmp, 'out'));
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+test('v2 extraction keeps archive alias, directory, and listing order', () => {
+    const compressed = Buffer.alloc(1024, 0x61);
+    const plain = Buffer.from('other unit');
+    withArchive([
+        { name: 'first', files: [{ name: 'unit.rgd', data: compressed, compress: true }] },
+        { name: 'second', files: [
+            { name: 'unit.rgd', data: plain },
+            { name: 'readme.txt', data: Buffer.from('not RGD') },
+        ] },
+    ], { aliases: ['attrib', 'extras'] }, (archive, out) => {
+        const expected = ['attrib\\first\\unit.rgd', 'attrib\\second\\unit.rgd',
+            'extras\\first\\unit.rgd', 'extras\\second\\unit.rgd'];
+        const listed = archive.listRgdFiles();
+        assert.deepStrictEqual(listed.map(file => file.path), expected);
+        assert.strictEqual(listed[0].size, compressed.length);
+        assert.strictEqual(listed[0].isCompressed, true);
+        assert.strictEqual(listed[1].isCompressed, false);
+        assert.deepStrictEqual(archive.extractFile('EXTRAS/SECOND/UNIT.RGD'), plain);
+        const extracted = archive.extractRgdFiles(out);
+        assert.deepStrictEqual(extracted, expected.map(file => path.join(out, ...file.split('\\'))));
+        assert.deepStrictEqual(extracted.map(file => fs.readFileSync(file)), [compressed, plain, compressed, plain]);
+    });
+});
+
+test('v4 extraction keeps the first case-insensitive match even when filtered out', () => {
+    const first = Buffer.from('first');
+    withArchive([{ name: 'units', files: [
+        { name: 'UNIT.RGD', data: first },
+        { name: 'unit.rgd', data: Buffer.from('second') },
+    ] }], { version: 4 }, (archive, out) => {
+        const extracted = archive.extractFiles(out, /unit\.rgd$/);
+        assert.deepStrictEqual(extracted, [path.join(out, 'Data', 'units', 'unit.rgd')]);
+        assert.deepStrictEqual(fs.readFileSync(extracted[0]), first);
+    });
 });
 
 if (process.exitCode) process.exit(process.exitCode);

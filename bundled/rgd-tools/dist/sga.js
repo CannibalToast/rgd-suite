@@ -250,11 +250,7 @@ class SgaArchive {
     get archiveType() {
         return this.header.archiveType;
     }
-    /**
-     * List all files in the archive
-     */
-    listFiles(pattern) {
-        const result = [];
+    *fileEntries() {
         for (let tocIdx = 0; tocIdx < this.tocs.length; tocIdx++) {
             const toc = this.tocs[tocIdx];
             const tocAlias = this.header.version === 4 ? 'Data' : toc.alias;
@@ -272,16 +268,25 @@ class SgaArchive {
                 const fullPath = dirPath
                     ? `${tocAlias}\\${dirPath}\\${file.name}`
                     : `${tocAlias}\\${file.name}`;
-                if (pattern && !pattern.test(fullPath))
-                    continue;
-                result.push({
-                    path: fullPath,
-                    name: file.name,
-                    size: file.dataLength,
-                    compressedSize: file.dataLengthCompressed,
-                    isCompressed: file.dataLengthCompressed !== file.dataLength
-                });
+                yield { fullPath, file };
             }
+        }
+    }
+    /**
+     * List all files in the archive
+     */
+    listFiles(pattern) {
+        const result = [];
+        for (const { fullPath, file } of this.fileEntries()) {
+            if (pattern && !pattern.test(fullPath))
+                continue;
+            result.push({
+                path: fullPath,
+                name: file.name,
+                size: file.dataLength,
+                compressedSize: file.dataLengthCompressed,
+                isCompressed: file.dataLengthCompressed !== file.dataLength
+            });
         }
         return result;
     }
@@ -295,39 +300,13 @@ class SgaArchive {
      * Extract a file by path
      */
     extractFile(filePath) {
-        // Normalize path
         filePath = filePath.replace(/\//g, '\\');
-        // Find the file
-        let foundFile = null;
-        for (let tocIdx = 0; tocIdx < this.tocs.length; tocIdx++) {
-            const toc = this.tocs[tocIdx];
-            const tocAlias = this.header.version === 4 ? 'Data' : toc.alias;
-            for (let fileIdx = 0; fileIdx < this.files.length; fileIdx++) {
-                const file = this.files[fileIdx];
-                // Find parent directory
-                let dirPath = '';
-                for (let dirIdx = 0; dirIdx < this.dirs.length; dirIdx++) {
-                    const dir = this.dirs[dirIdx];
-                    if (fileIdx >= dir.fileBegin && fileIdx < dir.fileEnd) {
-                        dirPath = dir.name || '';
-                        break;
-                    }
-                }
-                const fullPath = dirPath
-                    ? `${tocAlias}\\${dirPath}\\${file.name}`
-                    : `${tocAlias}\\${file.name}`;
-                if (fullPath.toLowerCase() === filePath.toLowerCase()) {
-                    foundFile = file;
-                    break;
-                }
-            }
-            if (foundFile)
-                break;
+        const lookupPath = filePath.toLowerCase();
+        for (const { fullPath, file } of this.fileEntries()) {
+            if (fullPath.toLowerCase() === lookupPath)
+                return this.extractFileByEntry(file);
         }
-        if (!foundFile) {
-            throw new Error(`File not found in archive: ${filePath}`);
-        }
-        return this.extractFileByEntry(foundFile);
+        throw new Error(`File not found in archive: ${filePath}`);
     }
     /**
      * Extract file by entry
@@ -355,20 +334,29 @@ class SgaArchive {
      */
     extractFiles(outputDir, pattern) {
         const pathMod = require('path');
-        const files = this.listFiles(pattern);
+        const entriesByPath = new Map();
+        const paths = [];
+        for (const { fullPath, file } of this.fileEntries()) {
+            const key = fullPath.toLowerCase();
+            // Match extractFile's first case-insensitive hit, even if the pattern excludes it.
+            if (!entriesByPath.has(key))
+                entriesByPath.set(key, file);
+            if (!pattern || pattern.test(fullPath))
+                paths.push(fullPath);
+        }
         const extracted = [];
         const resolvedBase = pathMod.resolve(outputDir);
-        for (const fileInfo of files) {
+        for (const filePath of paths) {
             try {
-                const rel = String(fileInfo.path || '').replace(/\\/g, '/');
+                const rel = filePath.replace(/\\/g, '/');
                 // Reject absolute paths and directory traversal (zip-slip).
                 if (!rel || rel.startsWith('/') || /^[a-zA-Z]:/.test(rel) || rel.includes('\0')) {
-                    console.error(`Skipping unsafe archive path: ${fileInfo.path}`);
+                    console.error(`Skipping unsafe archive path: ${filePath}`);
                     continue;
                 }
                 const parts = rel.split('/').filter((p) => p && p !== '.');
                 if (parts.some((p) => p === '..')) {
-                    console.error(`Skipping path traversal entry: ${fileInfo.path}`);
+                    console.error(`Skipping path traversal entry: ${filePath}`);
                     continue;
                 }
                 const outputPath = pathMod.resolve(resolvedBase, ...parts);
@@ -376,17 +364,21 @@ class SgaArchive {
                     ? resolvedBase
                     : resolvedBase + pathMod.sep;
                 if (outputPath !== resolvedBase && !outputPath.startsWith(baseWithSep)) {
-                    console.error(`Skipping out-of-bounds extract: ${fileInfo.path}`);
+                    console.error(`Skipping out-of-bounds extract: ${filePath}`);
                     continue;
                 }
-                const data = this.extractFile(fileInfo.path);
+                const lookupPath = filePath.replace(/\//g, '\\');
+                const entry = entriesByPath.get(lookupPath.toLowerCase());
+                if (!entry)
+                    throw new Error(`File not found in archive: ${lookupPath}`);
+                const data = this.extractFileByEntry(entry);
                 const dir = pathMod.dirname(outputPath);
                 fs.mkdirSync(dir, { recursive: true });
                 fs.writeFileSync(outputPath, data);
                 extracted.push(outputPath);
             }
             catch (e) {
-                console.error(`Failed to extract ${fileInfo.path}: ${e}`);
+                console.error(`Failed to extract ${filePath}: ${e}`);
             }
         }
         return extracted;
